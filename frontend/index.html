@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Real-Time Multilingual Speech-to-Text</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 860px; margin: 32px auto; padding: 0 16px; background: #f8fafc; color: #0f172a; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 18px; margin-bottom: 20px; }
+    button { padding: 8px 14px; border-radius: 6px; border: 1px solid #cbd5e1; cursor: pointer; background: #fff; }
+    button.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+    button.danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+    textarea, input { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1; margin-top: 6px; }
+    .history-item { border-top: 1px solid #e2e8f0; padding: 12px 0; }
+    .history-item:first-child { border-top: none; }
+    .actions { display: flex; gap: 8px; margin-top: 8px; }
+    .status { font-size: 0.9rem; color: #475569; margin-left: 8px; }
+  </style>
+</head>
+<body>
+  <h1>Real-Time Speech-to-Text (Hindi + English)</h1>
+
+  <div class="card">
+    <h2>Live Transcription</h2>
+    <div>
+      <button id="startBtn" class="primary">Start Mic</button>
+      <button id="stopBtn" disabled>Stop Mic</button>
+      <span id="status" class="status">Idle</span>
+    </div>
+    <textarea id="liveBox" rows="5" placeholder="Live transcribed text will appear here..."></textarea>
+    <div class="actions">
+      <input id="langMix" value="Hindi + English" style="max-width: 220px; margin-top: 0;" />
+      <button id="saveBtn" class="primary">Save to History</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Saved Transcriptions Dashboard</h2>
+    <div id="historyList">Loading...</div>
+  </div>
+
+  <script>
+    const API = "/api/transcriptions";
+    let ws, audioCtx, processor, mediaStream;
+
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const saveBtn = document.getElementById("saveBtn");
+    const liveBox = document.getElementById("liveBox");
+    const langMix = document.getElementById("langMix");
+    const statusEl = document.getElementById("status");
+    const historyList = document.getElementById("historyList");
+
+    function floatTo16BitPCM(float32Array) {
+      const buffer = new ArrayBuffer(float32Array.length * 2);
+      const view = new DataView(buffer);
+      let offset = 0;
+      for (let i = 0; i < float32Array.length; i++, offset += 2) {
+        const s = Math.max(-1, Math.min(1, float32Array[i]));
+        view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      }
+      return buffer;
+    }
+
+    function downsampleBuffer(buffer, inputSampleRate, targetSampleRate = 16000) {
+      if (targetSampleRate === inputSampleRate) return buffer;
+      const ratio = inputSampleRate / targetSampleRate;
+      const newLength = Math.round(buffer.length / ratio);
+      const result = new Float32Array(newLength);
+      let offsetResult = 0, offsetBuffer = 0;
+      while (offsetResult < result.length) {
+        const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
+        let accum = 0, count = 0;
+        for (let i = offsetBuffer; i < nextOffsetBuffer && i < buffer.length; i++) {
+          accum += buffer[i];
+          count++;
+        }
+        result[offsetResult] = accum / count;
+        offsetResult++;
+        offsetBuffer = nextOffsetBuffer;
+      }
+      return result;
+    }
+
+    startBtn.onclick = async () => {
+      const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${wsProto}//${location.host}/ws/transcribe`);
+      ws.binaryType = "arraybuffer";
+
+      ws.onopen = async () => {
+        try {
+          mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          audioCtx = new AudioContext();
+          const source = audioCtx.createMediaStreamSource(mediaStream);
+          processor = audioCtx.createScriptProcessor(4096, 1, 1);
+          source.connect(processor);
+          processor.connect(audioCtx.destination);
+
+          processor.onaudioprocess = (e) => {
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            const inputData = e.inputBuffer.getChannelData(0);
+            const downsampled = downsampleBuffer(inputData, audioCtx.sampleRate, 16000);
+            ws.send(floatTo16BitPCM(downsampled));
+          };
+
+          startBtn.disabled = true;
+          stopBtn.disabled = false;
+          statusEl.textContent = "Listening...";
+        } catch (err) {
+          statusEl.textContent = "Mic error: " + err.message;
+          stopRecording();
+        }
+      };
+
+      ws.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        if (data.type === "transcript") {
+          liveBox.value += data.text;
+        } else if (data.error) {
+          statusEl.textContent = "Error: " + data.error;
+        }
+      };
+
+      ws.onclose = () => {
+        stopRecording();
+      };
+    };
+
+    function stopRecording() {
+      if (processor) { processor.disconnect(); processor = null; }
+      if (audioCtx) { audioCtx.close(); audioCtx = null; }
+      if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send("STOP");
+        ws.close();
+      }
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      statusEl.textContent = "Stopped";
+    }
+
+    stopBtn.onclick = stopRecording;
+
+    saveBtn.onclick = async () => {
+      const text = liveBox.value.trim();
+      if (!text) return;
+      await fetch(API, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transcript_text: text, language_mix: langMix.value })
+      });
+      liveBox.value = "";
+      loadHistory();
+    };
+
+    async function loadHistory() {
+      const res = await fetch(API);
+      const items = await res.json();
+      if (!items.length) {
+        historyList.innerHTML = "<p>No saved transcriptions yet.</p>";
+        return;
+      }
+      historyList.innerHTML = items.map(item => `
+        <div class="history-item">
+          <div><strong>#${item.id}</strong> (${item.language_mix})</div>
+          <textarea id="edit-${item.id}" rows="2">${item.transcript_text}</textarea>
+          <div class="actions">
+            <button onclick="updateItem(${item.id})">Update</button>
+            <button class="danger" onclick="deleteItem(${item.id})">Delete</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    window.updateItem = async (id) => {
+      const updatedText = document.getElementById(`edit-${id}`).value;
+      await fetch(`${API}/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transcript_text: updatedText })
+      });
+      loadHistory();
+    };
+
+    window.deleteItem = async (id) => {
+      await fetch(`${API}/${id}`, { method: "DELETE" });
+      loadHistory();
+    };
+
+    loadHistory();
+  </script>
+</body>
+</html>
